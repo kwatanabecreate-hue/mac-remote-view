@@ -1,0 +1,11 @@
+:8090 {
+	handle_path /ctrl/* {
+		reverse_proxy 127.0.0.1:8088
+	}
+	handle_path /view/* {
+		reverse_proxy 127.0.0.1:8091
+	}
+	handle {
+		respond 404
+	}
+}

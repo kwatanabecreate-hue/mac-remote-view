@@ -1,0 +1,70 @@
+# 仮想の Mac（Intel）の画面をブラウザで見られるようにし、外から操作できる窓口を開く。手で起動する。
+# 画面を映すページは ci/view.py（鍵は秘密の値 VIEW_KEY）、操作の窓口は ci/ctrl.py（秘密の値 CTRL_TOKEN）。Caddy でまとめて cloudflared の一時的な URL 1本で出す。
+# URL は VIEW_KEY で暗号化してから live-<実行の番号> のブランチに置く。
+name: remote
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 開いておく分
+        default: '30'
+      install_cc:
+        description: Creative Cloud を入れるか（yes/no）
+        default: 'yes'
+permissions:
+  contents: write
+jobs:
+  remote:
+    runs-on: macos-15-intel
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: 部品
+        run: |
+          curl -sL -o /tmp/cf.tgz https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-darwin-amd64.tgz
+          tar -xzf /tmp/cf.tgz -C /tmp && /tmp/cloudflared --version
+          brew install -q cliclick caddy || true
+      - name: 起動
+        env:
+          CTRL_TOKEN: ${{ secrets.CTRL_TOKEN }}
+          VIEW_KEY: ${{ secrets.VIEW_KEY }}
+        run: |
+          nohup python3 ci/ctrl.py > /tmp/ctrl.log 2>&1 &
+          nohup python3 ci/view.py > /tmp/view.log 2>&1 &
+          cp ci/Caddyfile /tmp/Caddyfile
+          nohup caddy run --config /tmp/Caddyfile --adapter caddyfile > /tmp/caddy.log 2>&1 &
+          sleep 3
+          V=""
+          nohup /tmp/cloudflared tunnel --no-autoupdate --protocol http2 --url http://localhost:8090 > /tmp/t.log 2>&1 &
+          for i in $(seq 45); do V=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' /tmp/t.log | head -1); [ -n "$V" ] && break; sleep 2; done
+          if [ -z "$V" ]; then
+            echo "cloudflared の URL が出なかったので localhost.run を使う"
+            nohup ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -R 80:localhost:8090 nokey@localhost.run > /tmp/l.log 2>&1 < /dev/null &
+            for i in $(seq 30); do V=$(grep -o 'https://[a-z0-9.-]*' /tmp/l.log | grep -v -E 'admin\.|twitter|localhost\.run/docs' | head -1); [ -n "$V" ] && break; sleep 2; done
+          fi
+          echo "URL の長さ ${#V}"
+          python3 - "$V" > live.txt <<'PY'
+          import base64, hashlib, os, sys
+          key = os.environ["VIEW_KEY"].encode()
+          msg = ("vnc=%s\nctrl=%s/ctrl\n" % (sys.argv[1], sys.argv[1])).encode()
+          nonce = os.urandom(16)
+          ks = b"".join(hashlib.sha256(key + nonce + i.to_bytes(4, "big")).digest() for i in range(len(msg) // 32 + 1))
+          print(base64.b64encode(nonce + bytes(a ^ b for a, b in zip(msg, ks))).decode())
+          PY
+          git config user.name User; git config user.email noreply@example.com
+          git checkout -q -b "live-${{ github.run_id }}"
+          git add live.txt && git commit -q -m "live urls (sealed)" && git push -q origin "live-${{ github.run_id }}"
+          echo "書いた"
+      - name: Creative Cloud
+        if: inputs.install_cc == 'yes'
+        run: |
+          nohup bash -c 'brew install --cask adobe-creative-cloud; echo "exit $?"' > /tmp/cc.log 2>&1 &
+      - name: 待つ
+        run: |
+          end=$(( $(date +%s) + ${{ inputs.minutes }} * 60 ))
+          while [ ! -f /tmp/stop ]; do
+            [ -f /tmp/end ] && end=$(cat /tmp/end)
+            [ $(date +%s) -ge $end ] && break
+            sleep 10
+          done
+          echo "終わり"
